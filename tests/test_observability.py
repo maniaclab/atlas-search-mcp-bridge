@@ -33,6 +33,7 @@ class StubBroker:
         self.jwks = jwks
         self.requests: list[httpx2.Request] = []
         self.jwks_up = True
+        self.redeem_status = 200
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         self.requests.append(request)
@@ -41,7 +42,10 @@ class StubBroker:
                 return httpx2.Response(503)
             return httpx2.Response(200, json={"keys": self.jwks})
         if request.url.path.endswith("/v1/credentials/krb5/redeem"):
-            return httpx2.Response(200, json=_redeem_body())
+            return httpx2.Response(
+                self.redeem_status,
+                json=_redeem_body(status_code=self.redeem_status),
+            )
         return httpx2.Response(404)
 
     def fetches(self, suffix: str) -> list[httpx2.Request]:
@@ -80,14 +84,27 @@ def _log_lines(stream: io.StringIO) -> list[dict[str, Any]]:
     return [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
 
 
+_TOOLS_CALL = (
+    b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call",'
+    b' "params": {"name": "search", "arguments": {"query": "secret-term"}}}'
+)
+
+
 async def _call(
-    client: httpx.AsyncClient, token: str, **headers: str
+    client: httpx.AsyncClient,
+    token: str,
+    content: bytes = _TOOLS_CALL,
+    **headers: str,
 ) -> httpx.Response:
     return await client.post(
         "/mcp",
-        content=b'{"jsonrpc": "2.0", "method": "tools/list", "id": 1}',
+        content=content,
         headers={"Authorization": f"Bearer {token}", **headers},
     )
+
+
+def _audit_lines(stream: io.StringIO) -> list[dict[str, Any]]:
+    return [line for line in _log_lines(stream) if line["event"] == "audit"]
 
 
 # L1 ----------------------------------------------------------------------
@@ -167,6 +184,173 @@ async def test_uvicorn_lifecycle_lines_are_json(
     (line,) = _log_lines(log_stream)
     assert line["event"] == "Started server process [1]"
     assert line["level"] == "info"
+
+
+# Audit per MCP operation (#14) ------------------------------------------
+
+
+async def test_tools_call_is_audited_with_method_and_tool(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+) -> None:
+    response = await _call(client, make_token(sub="test-subject"))
+    assert response.status_code == 200
+    (audit,) = _audit_lines(log_stream)
+    assert audit["outcome"] == "success"
+    assert audit["subject"] == "test-subject"
+    assert audit["status_code"] == 200
+    assert (audit["mcp_method"], audit["tool"]) == ("tools/call", "search")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}',
+        b'{"jsonrpc": "2.0", "method": "notifications/initialized"}',
+        b'{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}',
+        b'{"jsonrpc": "2.0", "id": 3, "method": "ping"}',
+    ],
+    ids=["initialize", "initialized", "tools-list", "ping"],
+)
+async def test_protocol_plumbing_is_proxied_but_not_audited(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+    fake_curl: FakeCurl,
+    content: bytes,
+) -> None:
+    response = await _call(client, make_token(), content)
+    assert response.status_code == 200
+    assert response.json() == {"jsonrpc": "2.0", "result": {}}
+    assert fake_curl.stdin_file.read_bytes() == content
+    assert _audit_lines(log_stream) == []
+    # The access line still records that the request happened.
+    assert [line["event"] for line in _log_lines(log_stream)] == ["http.request"]
+
+
+async def test_batch_is_audited_once_per_tools_call(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+) -> None:
+    content = (
+        b'[{"jsonrpc": "2.0", "id": 1, "method": "tools/call",'
+        b' "params": {"name": "search", "arguments": {}}},'
+        b' {"jsonrpc": "2.0", "method": "notifications/initialized"},'
+        b' {"jsonrpc": "2.0", "id": 2, "method": "tools/call",'
+        b' "params": {"name": "aggregate", "arguments": {}}}]'
+    )
+    assert (await _call(client, make_token(), content)).status_code == 200
+    audits = _audit_lines(log_stream)
+    assert [(a["mcp_method"], a["tool"]) for a in audits] == [
+        ("tools/call", "search"),
+        ("tools/call", "aggregate"),
+    ]
+    assert {a["outcome"] for a in audits} == {"success"}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"not json", b'{"hello": "world"}'],
+    ids=["not-json", "not-jsonrpc"],
+)
+async def test_unclassifiable_body_is_proxied_and_audited_as_unknown(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+    fake_curl: FakeCurl,
+    content: bytes,
+) -> None:
+    response = await _call(client, make_token(), content)
+    assert response.status_code == 200
+    assert fake_curl.stdin_file.read_bytes() == content
+    (audit,) = _audit_lines(log_stream)
+    assert audit["outcome"] == "success"
+    assert audit["mcp_method"] == "unknown"
+    assert "tool" not in audit
+
+
+async def test_invalid_token_is_audited_with_the_operation(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+) -> None:
+    token = make_token(audience="some-other-service")
+    content = b'{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}'
+    assert (await _call(client, token, content)).status_code == 401
+    (audit,) = _audit_lines(log_stream)
+    assert (audit["outcome"], audit["reason"]) == ("error", "invalid_token")
+    assert audit["mcp_method"] == "tools/list"
+
+
+async def test_redeem_failure_is_audited_with_the_operation(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+    broker: StubBroker,
+) -> None:
+    broker.redeem_status = 500
+    content = b'{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}'
+    assert (await _call(client, make_token(), content)).status_code == 502
+    (audit,) = _audit_lines(log_stream)
+    assert (audit["outcome"], audit["reason"]) == ("error", "redeem_failed")
+    assert audit["mcp_method"] == "initialize"
+
+
+async def test_no_krb5_ticket_is_audited_with_the_operation(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+    broker: StubBroker,
+) -> None:
+    broker.redeem_status = 404
+    assert (await _call(client, make_token())).status_code == 401
+    (audit,) = _audit_lines(log_stream)
+    assert (audit["outcome"], audit["reason"]) == ("error", "no_krb5_ticket")
+    assert (audit["mcp_method"], audit["tool"]) == ("tools/call", "search")
+
+
+async def test_upstream_timeout_is_audited_with_the_operation(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings.curl_timeout_seconds = 1
+    monkeypatch.setenv("FAKE_CURL_SLEEP_SECONDS", "5")
+    content = b'{"jsonrpc": "2.0", "method": "notifications/initialized"}'
+    assert (await _call(client, make_token(), content)).status_code == 504
+    (audit,) = _audit_lines(log_stream)
+    assert (audit["outcome"], audit["reason"]) == ("error", "upstream_timeout")
+    assert audit["mcp_method"] == "notifications/initialized"
+
+
+async def test_upstream_call_failure_is_audited_with_the_operation(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_CURL_EXIT_CODE", "35")
+    assert (await _call(client, make_token(), b"not json")).status_code == 502
+    (audit,) = _audit_lines(log_stream)
+    assert (audit["outcome"], audit["reason"]) == ("error", "upstream_call_failed")
+    assert audit["mcp_method"] == "unknown"
+
+
+async def test_tool_arguments_are_never_logged(
+    client: httpx.AsyncClient,
+    make_token: Callable[..., str],
+    log_stream: io.StringIO,
+    broker: StubBroker,
+) -> None:
+    await _call(client, make_token())
+    broker.redeem_status = 500
+    await _call(client, make_token())
+    assert len(_audit_lines(log_stream)) == 2
+    assert "secret-term" not in log_stream.getvalue()
 
 
 # L3 ----------------------------------------------------------------------

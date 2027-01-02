@@ -18,8 +18,10 @@ expects the target backend to redeem the actual credential itself. CERN's
 OpenSearch cluster is a third-party service with no idea what an AF Broker
 Identity Token is, so something has to sit in between.
 
-This service is that something: a thin, stateless reverse proxy with **no
-MCP/JSON-RPC awareness at all**. Per request, it:
+This service is that something: a thin, stateless reverse proxy that
+forwards MCP/JSON-RPC traffic without interpreting it (it reads the JSON-RPC
+method only to label its audit log; see [Audit log](#audit-log)). Per
+request, it:
 
 1. Verifies the inbound `Authorization: Bearer` token against the broker's
    published JWKS ([af_credentials.verifier.BrokerTokenVerifier](https://github.com/maniaclab/af-credentials)).
@@ -61,6 +63,23 @@ are two separate aggregator entries rather than one parameterized one.
 Transparent byte-level proxying (rather than parsing and re-emitting
 individual JSON-RPC messages) is deliberate: it makes no assumption about
 OpenSearch's actual session/streaming semantics.
+
+## Audit log
+
+The bridge writes a structured `audit` log line per MCP operation, not per
+HTTP request: over streamable HTTP one tool call from the broker arrives as
+several POSTs (`initialize`, `notifications/initialized`, the call itself).
+Each line carries `mcp_method` (the JSON-RPC `method`) and, for `tools/call`,
+`tool` (`params.name`). Tool arguments (`params.arguments`) are never logged.
+
+| Request | Successful request | Failed request (`invalid_token`, `no_krb5_ticket`, `redeem_failed`, `upstream_timeout`, `upstream_call_failed`) |
+| --- | --- | --- |
+| `tools/call` | `audit`, with `tool` | `audit`, with `tool` |
+| `initialize`, `notifications/*`, `ping`, `tools/list`, other methods | access line (`http.request`) only | `audit` |
+| body that isn't JSON-RPC | `audit`, `mcp_method="unknown"` | `audit`, `mcp_method="unknown"` |
+
+A JSON-RPC batch is audited one line per message under the same rules, so a
+batch holding two tool calls writes two `audit` lines.
 
 ## Configuration
 
