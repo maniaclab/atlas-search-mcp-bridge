@@ -4,8 +4,9 @@ health probes.
 Per request: verify the inbound AF Broker Identity Token, redeem a krb5
 ticket for its subject at the broker, and forward the request body/headers
 to ``settings.target_url`` via ``curl --negotiate`` authenticated with that
-ticket. No MCP/JSON-RPC parsing happens here — see proxy_call.py's
-docstring for why transparent byte-level forwarding was chosen. Authorization
+ticket. The body is forwarded byte-for-byte — see proxy_call.py's
+docstring for why transparent byte-level forwarding was chosen — and is only
+read as JSON-RPC to label the audit log (see ``mcp_operations``). Authorization
 is a prerequisite the af-mcp-platform aggregator has already enforced before
 this service ever sees a call; a valid token proves the call genuinely came
 from the broker, and this service applies no capability logic of its own.
@@ -14,10 +15,11 @@ from the broker, and this service applies no capability logic of its own.
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import time
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 import structlog
@@ -67,6 +69,50 @@ def _elapsed_ms(started: float) -> float:
     return round((time.perf_counter() - started) * 1000, 1)
 
 
+# Successful requests are audited only for these methods: a tool call is the
+# operation itself, and a body we can't classify might be one. The rest
+# (initialize, notifications, ping, tools/list) is protocol plumbing that the
+# http.request access line already records.
+_AUDITED_METHODS = frozenset({"tools/call", "unknown"})
+
+
+def _mcp_operation(message: Any) -> dict[str, str]:
+    if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+        return {"mcp_method": "unknown"}
+    operation = {"mcp_method": message["method"]}
+    params = message.get("params")
+    if message["method"] == "tools/call" and isinstance(params, dict):
+        name = params.get("name")
+        if isinstance(name, str):
+            operation["tool"] = name
+    return operation
+
+
+def mcp_operations(body: bytes) -> list[dict[str, str]]:
+    """Name the MCP operations in a request body, one per JSON-RPC message.
+
+    Each operation has ``mcp_method`` and, for ``tools/call``, ``tool``
+    (``params.name``). ``params.arguments`` is never returned: it may carry
+    search terms. A batch gives one operation per message. A body that is
+    not JSON-RPC (including an empty body or an empty batch) gives a single
+    ``{"mcp_method": "unknown"}``, as does a message without a string
+    ``method`` (e.g. a JSON-RPC response).
+    """
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return [{"mcp_method": "unknown"}]
+    if isinstance(payload, list) and payload:
+        return [_mcp_operation(message) for message in payload]
+    return [_mcp_operation(payload)]
+
+
+def _audit(operations: list[dict[str, str]], **fields: Any) -> None:
+    """Write one ``audit`` line per operation."""
+    for operation in operations:
+        logger.info("audit", **fields, **operation)
+
+
 async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa: ARG001
     # `full_path` must be named exactly this to bind to the route's
     # `/{full_path:path}` template (FastAPI matches path params by function
@@ -78,11 +124,13 @@ async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa:
     started = time.perf_counter()
 
     token = _extract_bearer(request)
+    body = await request.body()
+    operations = mcp_operations(body)
 
     claims = await verifier.verify(token)
     if claims is None:
-        logger.info(
-            "audit",
+        _audit(
+            operations,
             outcome="error",
             reason="invalid_token",
             duration_ms=_elapsed_ms(started),
@@ -98,7 +146,6 @@ async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa:
         # af_credentials.proxy.TicketHandle -- mirroring ami-mcp's own
         # `with await self._proxy_client.proxy_file(bearer) as handle:` usage.
         with await proxy_client.ticket_file(token) as handle:
-            body = await request.body()
             try:
                 upstream = await asyncio.to_thread(
                     call_upstream,
@@ -111,8 +158,8 @@ async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa:
                     curl_bin=settings.curl_bin,
                 )
             except UpstreamTimeoutError as exc:
-                logger.info(
-                    "audit",
+                _audit(
+                    operations,
                     outcome="error",
                     duration_ms=_elapsed_ms(started),
                     reason="upstream_timeout",
@@ -128,8 +175,8 @@ async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa:
                     detail=str(exc),
                 ) from exc
             except UpstreamCallError as exc:
-                logger.info(
-                    "audit",
+                _audit(
+                    operations,
                     outcome="error",
                     duration_ms=_elapsed_ms(started),
                     reason="upstream_call_failed",
@@ -141,8 +188,8 @@ async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa:
                     detail=str(exc),
                 ) from exc
     except ProxyNotAvailableError as exc:
-        logger.info(
-            "audit",
+        _audit(
+            operations,
             outcome="error",
             duration_ms=_elapsed_ms(started),
             reason="no_krb5_ticket",
@@ -162,8 +209,8 @@ async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa:
             headers={"WWW-Authenticate": "Negotiate"},
         ) from exc
     except ProxyRedeemError as exc:
-        logger.info(
-            "audit",
+        _audit(
+            operations,
             outcome="error",
             duration_ms=_elapsed_ms(started),
             reason="redeem_failed",
@@ -175,8 +222,8 @@ async def _proxy_request(request: Request, full_path: str) -> Response:  # noqa:
             detail=exc.detail,
         ) from exc
 
-    logger.info(
-        "audit",
+    _audit(
+        [op for op in operations if op["mcp_method"] in _AUDITED_METHODS],
         outcome="success",
         duration_ms=_elapsed_ms(started),
         subject=claims.sub,
